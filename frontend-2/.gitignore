@@ -1,0 +1,68 @@
+# ======================
+# 🔐 ENV FILES (CRITICAL)
+# ======================
+.env
+.env.*
+backend/.env
+frontend-2/.env
+
+# ======================
+# 🐍 PYTHON
+# ======================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.sqlite3
+
+# ======================
+# 🤖 ML MODELS (IMPORTANT)
+# ======================
+*.pt
+*.pth
+*.h5
+backend/models/
+yolov8n.pt
+
+# ======================
+# 📂 DATASETS
+# ======================
+backend/fracture_dataset/
+backend/temp_val_data/
+
+# ======================
+# 📦 LOGS / OUTPUTS
+# ======================
+*.log
+*.txt
+output.txt
+models.log
+
+# ======================
+# ⚛️ NODE / FRONTEND
+# ======================
+node_modules/
+frontend-2/node_modules/
+
+dist/
+dist-ssr/
+build/
+
+# ======================
+# 🧪 TEST / CACHE
+# ======================
+.cache/
+coverage/
+
+# ======================
+# 💻 EDITOR FILES
+# ======================
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+
+# ======================
+# 🧾 MISC
+# ======================
+*.local

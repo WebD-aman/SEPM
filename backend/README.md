@@ -1,0 +1,1 @@
+# Backend Notes\n\nThe canonical installation, configuration, execution and testing instructions are in `../README.md`. This file is retained as a brief backend-specific architecture note; follow the package-level README for the current submission workflow.\n
