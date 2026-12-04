@@ -9,9 +9,9 @@
   --soft:#f0f7f7;
   --white:#ffffff;
   --accent:#f59e0b;
-  --red:#ef4444;
+  --red:#DC143C;
   --orange:#f97316;
-  --green:#22c55e;
+  --green:#556b2f;
 }
 body { font-family: 'DM Sans', sans-serif; background: var(--soft); color: var(--dark); transition: background-color 0.3s, color 0.3s; }
 body.dark-mode {
