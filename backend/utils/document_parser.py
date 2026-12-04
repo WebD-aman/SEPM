@@ -1,99 +1,70 @@
-"""
-utils/document_parser.py
-Extracts plain text from uploaded files (PDF or image).
-"""
-
+"""Extract text from supported medical document uploads."""
 import io
 import logging
+from pathlib import Path
 from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Extract text from a PDF file using pypdf."""
     try:
         from pypdf import PdfReader
-
         reader = PdfReader(io.BytesIO(file_bytes))
-        pages_text = []
-        for page_num, page in enumerate(reader.pages, 1):
-            text = page.extract_text() or ""
-            if text.strip():
-                pages_text.append(f"[Page {page_num}]\n{text.strip()}")
-
-        full_text = "\n\n".join(pages_text)
-        if not full_text.strip():
-            raise ValueError("PDF appears to be scanned / image-only. No extractable text found.")
-        return full_text
-
-    except ImportError:
-        raise RuntimeError("pypdf is not installed. Run: pip install pypdf")
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception as exc:
+                raise ValueError("Encrypted PDFs are not supported") from exc
+        pages = []
+        for page_no, page in enumerate(reader.pages, start=1):
+            page_text = (page.extract_text() or "").strip()
+            if page_text:
+                pages.append(f"[Page {page_no}]\n{page_text}")
+        text = "\n\n".join(pages).strip()
+        if not text:
+            raise ValueError("No selectable text found in PDF. Scanned PDFs require OCR before upload.")
+        return text
+    except ImportError as exc:
+        raise RuntimeError("pypdf is not installed") from exc
 
 
 def extract_text_from_image(file_bytes: bytes) -> str:
-    """OCR text extraction from an image using OCR.space API."""
-    import requests
-    import io
-    from PIL import Image
-    
     try:
-        # Pre-process image: Fix format compatibility (convert PNG/WEBP to standard JPEG)
-        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-        img.thumbnail((2000, 2000)) # Ensure dimensions aren't excessively large
-        
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        processed_bytes = buf.getvalue()
-
-        payload = {'isOverlayRequired': False, 'apikey': 'helloworld', 'language': 'eng'}
-        response = requests.post(
-            'https://api.ocr.space/parse/image',
-            files={'filename': ('image.jpg', processed_bytes, 'image/jpeg')},
-            data=payload
-        )
-        result = response.json()
-        
-        if result.get('IsErroredOnProcessing'):
-            err = result.get('ErrorMessage', ["Unknown error"])
-            raise Exception(err[0] if isinstance(err, list) else err)
-            
-        text = ""
-        for item in result.get('ParsedResults', []):
-            text += item.get('ParsedText', "") + "\n"
-            
-        if not text.strip():
-            raise ValueError("No text could be extracted from the image via OCR.")
-            
-        return text.strip()
-        
-    except Exception as e:
-        raise RuntimeError(f"Image text extraction failed: {str(e)}")
+        from PIL import Image, UnidentifiedImageError
+        import pytesseract
+        with Image.open(io.BytesIO(file_bytes)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(file_bytes)) as image:
+            image = image.convert("RGB")
+            image.thumbnail((2400, 2400))
+            text = pytesseract.image_to_string(image, timeout=30).strip()
+        if not text:
+            raise ValueError("No readable text found in the image")
+        return text
+    except ImportError as exc:
+        raise RuntimeError("Pillow and pytesseract are required for image OCR") from exc
+    except Exception as exc:
+        logger.warning("Local image OCR failed: %s", type(exc).__name__)
+        if isinstance(exc, ValueError):
+            raise
+        raise RuntimeError("Image OCR failed. Check that Tesseract is installed and available on PATH.") from exc
 
 
 def parse_uploaded_file(filename: str, file_bytes: bytes) -> Tuple[str, str]:
-    """
-    Route to the correct extractor based on file extension.
-
-    Returns:
-        (extracted_text, file_type)
-    """
-    name_lower = filename.lower()
-
-    if name_lower.endswith(".pdf"):
-        text = extract_text_from_pdf(file_bytes)
-        return text, "pdf"
-
-    elif any(name_lower.endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"]):
-        text = extract_text_from_image(file_bytes)
-        return text, "image"
-
-    elif name_lower.endswith(".txt"):
-        text = file_bytes.decode("utf-8", errors="replace")
+    if not file_bytes:
+        raise ValueError("Uploaded file is empty")
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        return extract_text_from_pdf(file_bytes), "pdf"
+    if suffix in {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"}:
+        return extract_text_from_image(file_bytes), "image"
+    if suffix == ".txt":
+        try:
+            text = file_bytes.decode("utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("Text file must use UTF-8 encoding") from exc
+        if not text:
+            raise ValueError("Text file is empty")
         return text, "txt"
-
-    else:
-        raise ValueError(
-            f"Unsupported file type: '{filename}'. "
-            "Please upload a PDF, image (PNG/JPG), or plain text file."
-        )
+    raise ValueError("Unsupported file type. Upload PDF, PNG, JPG, BMP, TIFF, WEBP, or TXT.")

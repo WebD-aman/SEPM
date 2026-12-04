@@ -1,6 +1,8 @@
+from config import settings
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status
 from typing import Dict, Any, Optional
 import logging
+from starlette.concurrency import run_in_threadpool
 from services.food_service import check_food_safety
 from utils.document_parser import parse_uploaded_file
 
@@ -27,9 +29,13 @@ async def check_food_endpoint(
     report_text = ""
     if med_report and med_report.filename:
         try:
-            report_bytes = await med_report.read()
-            report_text, _ = parse_uploaded_file(med_report.filename, report_bytes)
+            report_bytes = await med_report.read(settings.MAX_UPLOAD_BYTES + 1)
+            if len(report_bytes) > settings.MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds the configured size limit")
+            report_text, _ = await run_in_threadpool(parse_uploaded_file, med_report.filename, report_bytes)
             logger.info(f"Successfully extracted {len(report_text)} chars from {med_report.filename}")
+        except HTTPException:
+            raise
         except Exception as e:
             logger.warning(f"Failed to parse optional medical report for food safety: {e}")
             report_text = "Parsing failed, report ignored."
@@ -37,10 +43,13 @@ async def check_food_endpoint(
     # Read the food image bytes if provided
     food_bytes = None
     if food_image and food_image.filename:
-        food_bytes = await food_image.read()
+        food_bytes = await food_image.read(settings.MAX_UPLOAD_BYTES + 1)
+        if len(food_bytes) > settings.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds the configured size limit")
 
     try:
-        result = check_food_safety(
+        result = await run_in_threadpool(
+            check_food_safety,
             food_text=food_text,
             disease=disease,
             symptoms=symptoms,
@@ -52,7 +61,7 @@ async def check_food_endpoint(
     except Exception as e:
         logger.exception("Error during food safety check")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="The requested analysis could not be completed. Please try again."
         )
 
 from pydantic import BaseModel
@@ -61,45 +70,48 @@ class SuggestionRequest(BaseModel):
     field_type: str
     partial_text: str
 
+def _generate_suggestions(field_type: str, partial_text: str) -> dict:
+    import json
+    from groq import Groq
+    settings.require_groq()
+    client = Groq(api_key=settings.GROQ_API_KEY)
+    prompt = f"""
+You are a medical autocomplete assistant.
+Field category: {field_type!r}
+Typed prefix: {partial_text!r}
+Return 6 concise completions that begin with the typed prefix and belong only to the requested category.
+Return only JSON: {{"suggestions": ["..."]}}
+"""
+    completion = client.chat.completions.create(
+        model=settings.GROQ_MODEL,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": "Return valid JSON only."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.2,
+        max_tokens=180,
+    )
+    payload = json.loads(completion.choices[0].message.content or "{}")
+    suggestions = payload.get("suggestions", [])
+    if not isinstance(suggestions, list):
+        return {"suggestions": []}
+    prefix = partial_text.casefold()
+    cleaned = [
+        item.strip() for item in suggestions
+        if isinstance(item, str) and item.strip().casefold().startswith(prefix)
+    ]
+    return {"suggestions": cleaned[:8]}
+
+
 @router.post("/suggest")
 async def suggest_endpoint(request: SuggestionRequest):
-    if not request.partial_text or len(request.partial_text) < 2:
+    field_type = request.field_type.strip()[:80]
+    partial_text = request.partial_text.strip()[:100]
+    if len(partial_text) < 2 or not field_type:
         return {"suggestions": []}
-    
     try:
-        from groq import Groq
-        from config import settings
-        import json
-        
-        client = Groq(api_key=settings.GROQ_API_KEY)
-        
-        prompt = f"""
-You are an autocomplete assistant. The user is typing in a field specifically for: '{request.field_type}'.
-They have typed the prefix: "{request.partial_text}"
-
-IMPORTANT RULES:
-- EVERY single suggestion MUST begin exactly with the letters they typed: "{request.partial_text}". (e.g. if they type "Diab", suggest "Diabetes", "Diabetic Retinopathy", etc.)
-- If the field is for "food" or "meal description", suggest ONLY food items, recipes, or ingredients. Do NOT suggest diseases or allergies.
-- If the field is for "existing disease" or "symptoms", suggest ONLY medical conditions or symptoms. Do NOT suggest food.
-- If the field is for "allergies", suggest ONLY common allergies (e.g. peanuts, gluten).
-- Suggest 6 to 8 highly relevant completions matching the category '{request.field_type}'.
-
-Return ONLY valid JSON in this exact format:
-{{"suggestions": ["Item 1", "Item 2", "Item 3", "Item 4", "Item 5", "Item 6"]}}
-"""
-        completion = client.chat.completions.create(
-            model=settings.GROQ_MODEL,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": "You are a JSON-only medical autocomplete API."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.3,
-            max_tokens=150,
-        )
-        response_text = completion.choices[0].message.content
-        return json.loads(response_text)
-    except Exception as e:
-        logger.exception(f"Error fetching suggestions for {request.field_type}")
+        return await run_in_threadpool(_generate_suggestions, field_type, partial_text)
+    except Exception:
+        logger.exception("Autocomplete generation failed")
         return {"suggestions": []}
-

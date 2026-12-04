@@ -1,7 +1,9 @@
+from config import settings
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status
 from typing import Dict, Any, Optional
 import logging
 import requests
+from starlette.concurrency import run_in_threadpool
 from services.triage_service import assess_triage
 from utils.document_parser import parse_uploaded_file
 
@@ -28,9 +30,13 @@ async def check_triage(
     # Parse optional file to enrich context
     if file and file.filename:
         try:
-            file_bytes = await file.read()
-            report_text, _ = parse_uploaded_file(file.filename, file_bytes)
+            file_bytes = await file.read(settings.MAX_UPLOAD_BYTES + 1)
+            if len(file_bytes) > settings.MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds the configured size limit")
+            report_text, _ = await run_in_threadpool(parse_uploaded_file, file.filename, file_bytes)
             logger.info(f"Successfully extracted {len(report_text)} chars from {file.filename}")
+        except HTTPException:
+            raise
         except Exception as e:
             logger.warning(f"Failed to parse optional medical report: {e}")
             # We don't fail the whole request just because OCR failed, it's optional!
@@ -38,7 +44,8 @@ async def check_triage(
 
     try:
         # Call LLM service
-        result = assess_triage(
+        result = await run_in_threadpool(
+            assess_triage,
             symptoms=symptoms,
             duration=duration,
             age=age,
@@ -50,7 +57,7 @@ async def check_triage(
     except Exception as e:
         logger.exception("Error during triage assessment")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="The requested analysis could not be completed. Please try again."
         )
 
 @router.get("/hospitals")

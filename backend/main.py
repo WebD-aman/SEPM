@@ -1,105 +1,71 @@
+"""FastAPI application entry point."""
+from contextlib import asynccontextmanager
 import logging
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-import uvicorn
 
+from config import settings
 from routes import chat, triage, diet, food, drug, consultation
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("medai")
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Starting MedAI API")
+    # Lazy loading keeps deployments healthy when an optional RAG dependency is unavailable.
+    yield
+    logger.info("Stopping MedAI API")
+
+
 app = FastAPI(
-    title="MedAI RAG Backend",
-    description="RAG-powered medical AI chatbot using Pinecone + Groq LLaMA",
-    version="1.0.0"
+    title="MedAI API",
+    description="Medical information assistant and document RAG API",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# Allow frontend dev server and production origins with full CORS support
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
-# Catch-all OPTIONS handler to guarantee preflight responses carry CORS headers
-@app.options("/{full_path:path}")
-async def options_handler(full_path: str):
-    return JSONResponse(
-        content="OK",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "*",
-            "Access-Control-Allow-Headers": "*",
-        },
-    )
-
-
-# Pre-load embedding model on server startup (prevents 30s request timeouts on Render during first PDF upload)
-@app.on_event("startup")
-async def startup_event():
-    logger.info("Initializing MedAI Backend & pre-loading embedding model...")
-    try:
-        from services.embedding_service import get_embedding_model
-        get_embedding_model()
-        logger.info("Embedding model successfully loaded into memory.")
-    except Exception as e:
-        logger.warning("Startup embedding model pre-load notice: %s", e)
-
-
-# Global exception handlers to guarantee CORS headers are present even on errors
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"detail": exc.detail},
-        headers={"Access-Control-Allow-Origin": "*"},
-    )
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
 
 
 @app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    logger.error("Unhandled server exception: %s", exc, exc_info=True)
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"Document processing failed: {str(exc)}"},
-        headers={"Access-Control-Allow-Origin": "*"},
-    )
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled request error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "An internal server error occurred. Please try again."})
 
 
-# Register chat routes under /api/chat
 app.include_router(chat.router, prefix="/api/chat", tags=["chat"])
-
-# Register triage routes under /api/triage
 app.include_router(triage.router, prefix="/api/triage", tags=["triage"])
-
-# Register diet routes under /api/diet
 app.include_router(diet.router, prefix="/api/diet", tags=["diet"])
-
-# Register food routes under /api/food
 app.include_router(food.router, prefix="/api/food", tags=["food"])
-
-# Register drug routes under /api/drug
 app.include_router(drug.router, prefix="/api/drug", tags=["drug"])
-
-# Register consultation report routes under /api/consultation
 app.include_router(consultation.router, prefix="/api/consultation", tags=["consultation"])
 
 
-@app.get("/")
+@app.get("/", tags=["health"])
 async def root():
-    return {"message": "MedAI RAG Backend is running", "status": "ok"}
+    return {"message": "MedAI API is running", "status": "ok"}
 
 
-@app.get("/health")
+@app.get("/health", tags=["health"])
 async def health():
     return {"status": "healthy"}
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
-
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)

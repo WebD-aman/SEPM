@@ -35,9 +35,17 @@ def ingest_document(filename: str, file_bytes: bytes) -> dict:
             "num_vectors":   int,
         }
     """
+    if not file_bytes:
+        raise ValueError("Uploaded file is empty")
+    if len(file_bytes) > settings.MAX_UPLOAD_BYTES:
+        raise ValueError(f"File exceeds the {settings.MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit")
+
     # Step 1 — Extract text
     logger.info("Parsing document: %s", filename)
     text, file_type = parse_uploaded_file(filename, file_bytes)
+
+    if len(text) > settings.MAX_TEXT_CHARS:
+        raise ValueError("Extracted document text is too large to process")
 
     # Step 2 — Chunk
     chunks = split_text_into_chunks(
@@ -51,6 +59,8 @@ def ingest_document(filename: str, file_bytes: bytes) -> dict:
     # Step 3 — Embed
     logger.info("Embedding %d chunks …", len(chunks))
     embeddings = embed_texts(chunks)
+    if len(embeddings) != len(chunks):
+        raise RuntimeError("Embedding service returned an incomplete result")
 
     # Step 4 — Upsert into Pinecone
     session_id = str(uuid.uuid4())

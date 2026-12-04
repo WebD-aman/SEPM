@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import logging
+from starlette.concurrency import run_in_threadpool
 from services.consultation_service import generate_consultation_report
 
 router = APIRouter()
@@ -21,7 +22,7 @@ async def generate_report(body: TranscriptRequest):
         raise HTTPException(status_code=400, detail="Transcript cannot be empty.")
 
     try:
-        report = generate_consultation_report(body.transcript)
+        report = await run_in_threadpool(generate_consultation_report, body.transcript)
         return {"report": report}
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))

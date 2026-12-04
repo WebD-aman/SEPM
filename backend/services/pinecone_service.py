@@ -1,165 +1,118 @@
-"""
-services/pinecone_service.py
-Handles all Pinecone interactions:
-  - Create / connect to index
-  - Upsert document chunks with their embeddings
-  - Retrieve top-K similar chunks for a query embedding
-"""
-
 import logging
-import hashlib
-from typing import List, Dict, Any
-
+import json
+from functools import lru_cache
 from config import settings
 
 logger = logging.getLogger(__name__)
 
-_pinecone_index = None
 
+@lru_cache(maxsize=1)
+def _get_food_captioner():
+    """Load the optional BLIP image-captioning model once per worker."""
+    from transformers import pipeline
+    return pipeline("image-to-text", model="Salesforce/blip-image-captioning-base")
 
-def _get_pinecone_index():
-    """Lazy-initialise and cache the Pinecone index connection."""
-    global _pinecone_index
+SYSTEM_PROMPT = """You are MedAI, an elite clinical nutritionist and food safety specialist. 
+Your goal is to evaluate if a user's food or meal is safe for them to consume based on their medical background. 
 
-    if _pinecone_index is not None:
-        return _pinecone_index
+If given an image, visually analyze it alongside their text description to deduce the ingredients. Include hidden ingredients typically found in such meals (e.g. sugar in sauces, butter in pastries).
 
+CRITICAL CLINICAL REASONING RULES (MUST FOLLOW):
+1. NET GLYCEMIC LOAD MATTERS: Do NOT blindly penalize foods just for having "carbohydrates". You MUST evaluate Fiber and Protein. For example, Dal/Lentils contain carbs but have a low glycemic index, high fiber, and high protein, making them highly recommended and SAFE for Diabetes. 
+2. Combined effect of foods MUST be evaluated. If multiple harmful components exist → escalate risk level.
+3. If meal can cause SUDDEN spikes (e.g., refined sugar, white bread, honey) → mark as "Not Safe".
+4. Allergy presence → ALWAYS "Not Safe". Rating MUST be 0.
+5. VARY YOUR RATINGS. Do not just output 4.2. Output precise decimals based on exact calculations (e.g. 3.8, 6.7, 8.1).
+6. INPUT VALIDATION: If the Meal Description, Image Description, Disease, or Allergy is clearly nonsensical, abstract, an inanimate object (e.g. "Shoes", "Car", "Chair"), or unrelated to food/health, you MUST return VERDICT "Invalid" with rating 0.
+
+CLASSIFICATION LOGIC:
+- "Safe" → No significant risk. Net glycemic impact is minimal or healthy.
+- "Slightly Unsafe" → Moderate risk, portion dependent (e.g. white rice mixed with veggies).
+- "Not Safe" → High or immediate risk (allergens, pure sugar in diabetes, etc).
+- "Invalid" → The input is abstract, inedible, or nonsensical.
+
+IMPORTANT: Use clinical precision. Recognize healthy complex carbs vs refined carbs.
+
+Output format: You MUST return your answer as a valid, strictly formatted JSON object exactly as specified below, and NOTHING else.
+
+JSON Structure:
+{
+  "verdict": "Safe" | "Slightly Unsafe" | "Not Safe" | "Invalid",
+  "rating": float,   // A diverse safety rating out of 10.
+  "reason": "MUST BE FORMATTED IN MARKDOWN. First two lines MUST be bullet points: 1) '🍲 **Food/meal**: [Name]' 2) '🦠 **Disease**: [Name]'. Then use bullet points, emojis, and **bold** text to explain the medical reasoning (glycemic load, fiber, etc).",
+  "risks": "MUST BE FORMATTED IN MARKDOWN. Use bullet points, emojis, and **bold** text to list physiological negative effects.",
+  "alternatives": "MUST BE FORMATTED IN MARKDOWN. Use bullet points, emojis, and **bold** text to provide actionable alternatives or changes to make it safe.",
+  "nutrition": {
+    "carbs": int,      // Percentage of carbs in this meal
+    "protein": int,    // Percentage of protein in this meal
+    "fats": int        // Percentage of fats in this meal
+  }
+}
+
+The sum of carbs, protein, and fats MUST equal 100.
+"""
+
+def check_food_safety(food_text: str, disease: str, symptoms: str, allergies: str, report_text: str = "", file_bytes: bytes = None) -> dict:
     try:
-        from pinecone import Pinecone, ServerlessSpec
+        from groq import Groq
     except ImportError:
-        raise RuntimeError(
-            "pinecone-client not installed. Run: pip install pinecone-client"
-        )
+        raise RuntimeError("groq not installed. Run: pip install groq")
 
-    pc = Pinecone(api_key=settings.PINECONE_API_KEY)
+    client = Groq(api_key=settings.GROQ_API_KEY)
 
-    # Create the index if it doesn't exist yet
-    existing_indexes = [idx.name for idx in pc.list_indexes()]
-    if settings.PINECONE_INDEX_NAME not in existing_indexes:
-        logger.info(
-            "Creating Pinecone index '%s' (dim=%d) …",
-            settings.PINECONE_INDEX_NAME,
-            settings.EMBEDDING_DIMENSION,
-        )
-        pc.create_index(
-            name=settings.PINECONE_INDEX_NAME,
-            dimension=settings.EMBEDDING_DIMENSION,
-            metric="cosine",
-            spec=ServerlessSpec(
-                cloud=settings.PINECONE_CLOUD,
-                region=settings.PINECONE_REGION,
-            ),
-        )
-        logger.info("Pinecone index created.")
-    else:
-        logger.info("Connected to existing Pinecone index '%s'.", settings.PINECONE_INDEX_NAME)
+    # Build context string
+    context_builder = []
+    if food_text: context_builder.append(f"- Meal Description: {food_text}")
+    if disease: context_builder.append(f"- Existing Disease(s): {disease}")
+    if symptoms: context_builder.append(f"- Symptoms: {symptoms}")
+    if allergies: context_builder.append(f"- Allergies: {allergies}")
+    if report_text: context_builder.append(f"- Medical Report Details: {report_text}")
+    
+    # Process image if provided using Local HuggingFace Transformers
+    if file_bytes:
+        logger.info("Image detected. Processing via HuggingFace locally.")
+        import io
+        from PIL import Image
+        try:
+            pil_img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+            captioner = _get_food_captioner()
+            caption_result = captioner(pil_img)
+            image_description = caption_result[0]["generated_text"]
+            logger.info(f"Local Image Description: {image_description}")
+            context_builder.append(f"- Extracted Image Action/Description: {image_description}")
+        except Exception as e:
+            logger.error(f"Image processing failed: {e}")
+            context_builder.append("- Image uploaded but it could not be read properly.")
+            
+    text_prompt = "Evaluate the safety of this meal based on the following details:\n" + "\n".join(context_builder)
 
-    _pinecone_index = pc.Index(settings.PINECONE_INDEX_NAME)
-    return _pinecone_index
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": text_prompt}
+    ]
+    
+    logger.info("Text + Image data combined. Using premium 70B payload.")
+    model = settings.GROQ_MODEL
 
-
-def _chunk_id(session_id: str, chunk_index: int) -> str:
-    """Generate a deterministic vector ID from the session + chunk position."""
-    raw = f"{session_id}::{chunk_index}"
-    return hashlib.md5(raw.encode()).hexdigest()
-
-
-def upsert_document_chunks(
-    chunks: List[str],
-    embeddings: List[List[float]],
-    session_id: str,
-    filename: str,
-) -> int:
-    """
-    Upsert embedded chunks into Pinecone under a given session namespace.
-
-    Args:
-        chunks:     List of text chunks.
-        embeddings: Corresponding embedding vectors.
-        session_id: Unique ID for this upload session (used as Pinecone namespace).
-        filename:   Original filename stored in metadata.
-
-    Returns:
-        Number of vectors upserted.
-    """
-    index = _get_pinecone_index()
-
-    vectors = []
-    for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-        vectors.append(
-            {
-                "id": _chunk_id(session_id, i),
-                "values": embedding,
-                "metadata": {
-                    "text": chunk,
-                    "chunk_index": i,
-                    "filename": filename,
-                    "session_id": session_id,
-                },
-            }
-        )
-
-    # Pinecone recommends batches of ≤ 100 vectors
-    batch_size = 100
-    total_upserted = 0
-    for start in range(0, len(vectors), batch_size):
-        batch = vectors[start : start + batch_size]
-        index.upsert(vectors=batch, namespace=session_id)
-        total_upserted += len(batch)
-
-    logger.info(
-        "Upserted %d vectors into namespace '%s'.", total_upserted, session_id
-    )
-    return total_upserted
-
-
-def retrieve_similar_chunks(
-    query_embedding: List[float],
-    session_id: str,
-    top_k: int = 5,
-) -> List[Dict[str, Any]]:
-    """
-    Query Pinecone for the most similar chunks to the given embedding.
-
-    Args:
-        query_embedding: Query vector.
-        session_id:      Namespace to search in (limits search to this document).
-        top_k:           Number of results to return.
-
-    Returns:
-        List of dicts with keys: text, score, chunk_index, filename.
-    """
-    index = _get_pinecone_index()
-
-    response = index.query(
-        vector=query_embedding,
-        top_k=top_k,
-        namespace=session_id,
-        include_metadata=True,
-    )
-
-    results = []
-    for match in response.matches:
-        results.append(
-            {
-                "text": match.metadata.get("text", ""),
-                "score": match.score,
-                "chunk_index": int(match.metadata.get("chunk_index", -1)),
-                "filename": match.metadata.get("filename", ""),
-            }
-        )
-
-    logger.info(
-        "Retrieved %d similar chunks from namespace '%s'.", len(results), session_id
-    )
-    return results
-
-
-def delete_session_namespace(session_id: str) -> None:
-    """Delete all vectors belonging to a session (cleanup after conversation)."""
-    index = _get_pinecone_index()
     try:
-        index.delete(delete_all=True, namespace=session_id)
-        logger.info("Deleted namespace '%s' from Pinecone.", session_id)
+        completion = client.chat.completions.create(
+            model=model,
+            response_format={"type": "json_object"},
+            messages=messages,
+            temperature=0.4,
+            max_tokens=2048,
+            top_p=0.9,
+        )
+
+        response_text = completion.choices[0].message.content
+        
+        try:
+            safety_data = json.loads(response_text)
+            return safety_data
+        except json.JSONDecodeError as decode_err:
+            logger.error(f"Failed to parse Groq JSON output: {decode_err}\nRaw text: {response_text}")
+            raise Exception("Invalid JSON structure returned by the AI.")
+            
     except Exception as e:
-        logger.warning("Could not delete namespace '%s': %s", session_id, e)
+        logger.exception("Error calling Groq for food safety analysis")
+        raise e

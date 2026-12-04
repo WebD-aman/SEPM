@@ -1,5 +1,4 @@
 import logging
-from groq import Groq
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -82,6 +81,11 @@ def generate_consultation_report(transcript: str) -> str:
     if not transcript or not transcript.strip():
         raise ValueError("Transcript cannot be empty.")
 
+    try:
+        from groq import Groq
+    except ImportError as exc:
+        raise RuntimeError("groq is not installed") from exc
+    settings.require_groq()
     client = Groq(api_key=settings.GROQ_API_KEY)
     prompt = REPORT_PROMPT_TEMPLATE.format(transcript=transcript.strip())
 
